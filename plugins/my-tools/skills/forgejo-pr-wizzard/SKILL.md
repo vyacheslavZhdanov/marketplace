@@ -1,13 +1,13 @@
 ---
 name: forgejo-pr-wizzard
-description: Use when user asks to create a PR, open a pull request, push current branch as PR, or submit code for review via Forgejo (git.global.internal), or when the repo's origin remote points to git.global.internal. Fetches Jira ticket context automatically and creates a structured PR via the bundled forgejo.py CLI.
+description: Create a Forgejo pull request when the user asks to open a PR or submit a branch for review. Uses Jira context, the local Git diff, and the Forgejo MCP server.
 ---
 
 # Forgejo PR Wizzard
 
 ## Overview
 
-Создаёт Pull Request в Forgejo с контекстом из Jira и анализом diff через мини-CLI `scripts/forgejo.py`, который лежит в папке скилла (`${CLAUDE_SKILL_DIR}`).
+Создаёт Pull Request через MCP-сервер `forgejo` с контекстом из Jira и анализом локального diff. CLI `scripts/forgejo.py` выполняет предварительную проверку и подбирает ревьюеров.
 
 **Репозиторий:** определяется по `git remote origin` (для этого проекта — `GRI_Android/sunlight` на `git.global.internal`).
 
@@ -18,7 +18,8 @@ description: Use when user asks to create a PR, open a pull request, push curren
 | Инструмент | Назначение |
 |---|---|
 | `python "${CLAUDE_SKILL_DIR}/../../scripts/jira.py"` | Получение summary и URL Jira-задачи (`--help` — все команды) |
-| `python "${CLAUDE_SKILL_DIR}/scripts/forgejo.py"` | Проверки и создание PR в Forgejo (`--help` — все команды) |
+| MCP-сервер `forgejo` | Чтение и создание PR, поиск пользователей, назначение ревьюеров |
+| `python "${CLAUDE_SKILL_DIR}/scripts/forgejo.py"` | Проверка ветки и подбор ревьюеров |
 | `AskUserQuestion` | Выбор целевой ветки и ревьюеров (НЕ для согласования описания) |
 
 ### Предусловия окружения
@@ -28,10 +29,8 @@ description: Use when user asks to create a PR, open a pull request, push curren
 - В корне git-репозитория проекта (папка `.secrets/` должна быть в `.gitignore`):
   - `.secrets/forgejo.json` — `{"url": "https://git.global.internal", "username": "<логин>", "token": "<токен Forgejo>"}`
   - `.secrets/gri-ca.pem` — CA-цепочка GRI (другой путь можно задать полем `"ca_file"` в конфиге)
-- Проверка: `python "${CLAUDE_SKILL_DIR}/scripts/forgejo.py" whoami` (запускать из папки проекта)
+- Для MCP настрой локальный запуск по README маркетплейса. Проверь подключение через `get_my_user_info`. Убедись, что хост и пользователь MCP соответствуют проектному Forgejo перед записью.
 - Текущая ветка содержит номер задачи в формате `ECO-XXXX`
-
-`fj` и `curl` для Forgejo **не использовать**: на этой машине им не доверен корпоративный сертификат, работает только `forgejo.py` из скилла.
 
 ## Шаги
 
@@ -123,9 +122,9 @@ python "${CLAUDE_SKILL_DIR}/scripts/forgejo.py" pr create --base "<ЦЕЛЕВА�
 EOF
 ```
 
-Если dry-run прошёл без ошибок и предупреждений — повтори ту же команду **без** `--dry-run`. Если скрипт сообщил об ошибке или предупреждении (ветка не найдена, расходится с локальной, PR уже открыт) — покажи сообщение пользователю и не создавай PR.
+При ошибке или предупреждении dry-run остановись и покажи сообщение пользователю. После успешной проверки вызови MCP-инструмент `create_pull_request` для владельца и репозитория из `origin`. Передай `head`, `base`, `title` и `body` из проверенных данных. Если результат создания неизвестен из-за обрыва соединения, проверь открытые PR этой ветки, прежде чем повторять запись.
 
-`--head` не нужен — берётся текущая ветка. Ревьюеров (`--reviewer LOGIN`) добавляй здесь, только если пользователь их уже назвал (иначе их предложит шаг 5); логины Forgejo ищутся через `python "${CLAUDE_SKILL_DIR}/scripts/forgejo.py" api GET 'users/search?q=<фамилия>'`.
+Если пользователь уже назвал ревьюеров, найди логины через `search_users` и назначь их через `create_review_requests` для номера созданного PR.
 
 ### 5. Предложи ревьюеров из команды
 
@@ -140,7 +139,9 @@ python "${CLAUDE_SKILL_DIR}/scripts/forgejo.py" reviewers suggest --pr <N> --jso
 - Кандидатов нет — пропусти шаг.
 - Скрипт вернул ошибку (нет доступа к команде, сеть) — сообщи об этом в итоговом сообщении и пропусти шаг; PR уже создан.
 
-Задай **один** вызов `AskUserQuestion`, все вопросы с `multiSelect: true`:
+Если форма допускает только одиночный выбор или недоступна, покажи кандидатов по порядку и попроси одним сообщением перечислить выбранные фамилии.
+
+Если доступен мультивыбор, задай **один** вызов `AskUserQuestion`, все вопросы с `multiSelect: true`:
 - Кандидаты по порядку раскладываются по 4 на вопрос, до 4 вопросов (максимум 16 человек; остальные не показываются).
 - Вопрос не может содержать меньше 2 опций: если в последнюю группу попал один человек, перенеси в неё одного из предыдущей (например, 4+1 → 3+2).
 - Заголовки (`header`): «Ревьюеры 1», «Ревьюеры 2», …
@@ -149,21 +150,17 @@ python "${CLAUDE_SKILL_DIR}/scripts/forgejo.py" reviewers suggest --pr <N> --jso
 
 По ответу:
 - Ничего не выбрано — ревьюеров не добавляй.
-- Фамилии из «Other» найди через `api GET 'users/search?q=<фамилия>'`; если совпадений несколько или ни одного — уточни у пользователя текстом.
-- Добавь всех выбранных одной командой:
-
-```bash
-python "${CLAUDE_SKILL_DIR}/scripts/forgejo.py" pr edit <N> --add-reviewer <LOGIN1> --add-reviewer <LOGIN2>
-```
+- Фамилии из «Other» найди через `search_users`. Если совпадений несколько или ни одного, уточни у пользователя текстом.
+- Назначь всех выбранных одним вызовом `create_review_requests`.
 
 ### 6. Итог
 
-**Без дополнительного запроса от пользователя** проверь PR (`python "${CLAUDE_SKILL_DIR}/scripts/forgejo.py" pr view <N>`) и выведи текстовым сообщением в чат:
+**Без дополнительного запроса от пользователя** прочитай созданный PR через `get_pull_request_by_index` и выведи текстовым сообщением в чат:
 - Ссылку на созданный PR
 - Заголовок PR
 - Описание PR
 - Ревьюеров (строка «Ревьюеры»)
-- Если в строке «Статус» указаны «конфликты» — сообщи об этом
+- Если Forgejo сообщает о конфликте с целевой веткой — укажи это
 
 Это финальный шаг скилла — не завершай ответ без него.
 
@@ -212,8 +209,6 @@ python "${CLAUDE_SKILL_DIR}/scripts/forgejo.py" pr edit <N> --add-reviewer <LOGI
 | Описание через `--body "..."` с backticks | Использовать `--body-file -` и heredoc `<<'EOF'` |
 | Создание PR без dry-run | Сначала `--dry-run`, потом реальный вызов |
 | Jira через Atlassian MCP | Jira теперь self-hosted, MCP к ней не подключается — только `jira.py` |
-| Попытка использовать `fj`/`curl` | Только `forgejo.py` из скилла — им доверен CA GRI |
-| `api GET /users/...` с ведущим `/` в Git Bash | Писать путь без ведущего `/`: `users/search?q=...` |
 | Ожидание `close_source_branch` как в Bitbucket | В Forgejo удаление ветки выбирается при мёрже, при создании PR не задаётся |
 | Итог PR выведен до вопроса о ревьюерах | Сначала `AskUserQuestion` (шаг 5), потом итоговое сообщение (шаг 6) — иначе диалог перекроет текст |
 | Ревьюеры собраны вручную через `api` и `teams/.../members` | Только `reviewers suggest --pr <N> --json`: он уже учитывает активность и исключения |
