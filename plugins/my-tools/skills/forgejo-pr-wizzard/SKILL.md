@@ -17,14 +17,14 @@ description: Create a Forgejo pull request when the user asks to open a PR or su
 
 | Инструмент | Назначение |
 |---|---|
-| `python "${CLAUDE_SKILL_DIR}/../../scripts/jira.py"` | Получение summary и URL Jira-задачи (`--help` — все команды) |
+| MCP-сервер `jira` | Получение заголовка и ссылки задачи через `jira_get_issue` |
 | MCP-сервер `forgejo` | Чтение и создание PR, поиск пользователей, назначение ревьюеров |
 | `python "${CLAUDE_SKILL_DIR}/scripts/forgejo.py"` | Проверка ветки и подбор ревьюеров |
 | `AskUserQuestion` | Выбор целевой ветки и ревьюеров (НЕ для согласования описания) |
 
 ### Предусловия окружения
 
-- Доступ к Jira `https://jira.sun-team.ru` (внутренняя сеть, нужен VPN): в корне проекта `.secrets/jira.json` — `{"url": "https://jira.sun-team.ru", "token": "<Personal Access Token>"}`; проверка: `python "${CLAUDE_SKILL_DIR}/../../scripts/jira.py" whoami`
+- Подключённый MCP-сервер `jira` для `https://jira.sun-team.ru`. Для доступа нужен корпоративный VPN.
 - Python 3 (скрипт использует только stdlib)
 - В корне git-репозитория проекта (папка `.secrets/` должна быть в `.gitignore`):
   - `.secrets/forgejo.json` — `{"url": "https://git.global.internal", "username": "<логин>", "token": "<токен Forgejo>"}`
@@ -44,13 +44,13 @@ description: Create a Forgejo pull request when the user asks to open a PR or su
 git branch --show-current
 ```
 
-Получи summary задачи и её URL:
+Вызови `jira_get_issue` на сервере `jira`. Передай ключ задачи из названия ветки в `issue_key`.
 
-```bash
-python "${CLAUDE_SKILL_DIR}/../../scripts/jira.py" issue ECO-XXXX --fields summary
+```json
+{"issue_key": "ECO-XXXX", "fields": "summary", "comment_limit": 0, "update_history": false}
 ```
 
-В первой строке вывода — ключ и ссылка вида `https://jira.sun-team.ru/browse/ECO-XXXX`.
+Используй поля `summary` и `browse_url`. При ошибке чтения задачи покажи сообщение MCP.
 
 #### 1б. Целевая ветка
 
@@ -208,7 +208,6 @@ python "${CLAUDE_SKILL_DIR}/scripts/forgejo.py" reviewers suggest --pr <N> --jso
 | Английский язык в описании | Переключить на русский |
 | Описание через `--body "..."` с backticks | Использовать `--body-file -` и heredoc `<<'EOF'` |
 | Создание PR без dry-run | Сначала `--dry-run`, потом реальный вызов |
-| Jira через Atlassian MCP | Jira теперь self-hosted, MCP к ней не подключается — только `jira.py` |
 | Ожидание `close_source_branch` как в Bitbucket | В Forgejo удаление ветки выбирается при мёрже, при создании PR не задаётся |
 | Итог PR выведен до вопроса о ревьюерах | Сначала `AskUserQuestion` (шаг 5), потом итоговое сообщение (шаг 6) — иначе диалог перекроет текст |
 | Ревьюеры собраны вручную через `api` и `teams/.../members` | Только `reviewers suggest --pr <N> --json`: он уже учитывает активность и исключения |

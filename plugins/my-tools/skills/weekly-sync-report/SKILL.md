@@ -18,50 +18,45 @@ description: Use when user asks to prepare a weekly sync report ("виклик"/
 
 | Инструмент | Назначение |
 |---|---|
-| `python "${CLAUDE_SKILL_DIR}/../../scripts/jira.py"` | Поиск задач по worklog и по спринту (`--help` — все команды) |
-| `Bash` | Расчёт диапазона дат |
+| MCP-сервер `jira` | Поиск задач по worklog и по спринту через `jira_search` |
 
-**Jira:** self-hosted `https://jira.sun-team.ru` (внутренняя сеть, нужен VPN). Конфиг — `.secrets/jira.json` в корне проекта: `{"url": "https://jira.sun-team.ru", "token": "<Personal Access Token>"}`. Проверка: `python "${CLAUDE_SKILL_DIR}/../../scripts/jira.py" whoami`.
+**Jira:** подключённый MCP-сервер `jira` для `https://jira.sun-team.ru`. Для доступа нужен корпоративный VPN.
 
 ## Шаги
 
+Для каждой выборки `jira_search` начни с `start_at: 0` и `limit: 50`. Следующий `start_at` равен предыдущему плюс число элементов в `issues`. Продолжай до `total` результатов или пустой страницы, сохраняя порядок JQL. Бери заголовок из `issues[].summary`, ссылку из `issues[].browse_url`.
+
 ### 1. Рассчитай диапазон дат для раздела "прошлая неделя"
 
-Диапазон всегда [вторник прошлой недели; понедельник текущей недели], независимо от того, в какой день недели запущен скилл:
-
-```bash
-monday=$(date -d "today -$(( $(date +%u) - 1 )) days" +%F)
-tuesday_prev=$(date -d "$monday -6 days" +%F)
-echo "$tuesday_prev -> $monday"
-```
+Найди понедельник текущей недели по локальной дате (`<monday>`). Вычти шесть дней, чтобы получить вторник прошлой недели (`<tuesday_prev>`). Обе границы включены. Формат дат `YYYY-MM-DD`.
 
 ### 2. Запроси задачи со списанным временем
 
-```bash
-python "${CLAUDE_SKILL_DIR}/../../scripts/jira.py" search 'project = ECO AND worklogAuthor = currentUser() AND worklogDate >= "<tuesday_prev>" AND worklogDate <= "<monday>" ORDER BY updated DESC'
-```
+Вызови `jira_search` с такими параметрами.
 
-Каждая строка вывода: `ключ  summary  ссылка` (через табуляцию).
+```json
+{
+  "jql": "project = ECO AND worklogAuthor = currentUser() AND worklogDate >= \"<tuesday_prev>\" AND worklogDate <= \"<monday>\" ORDER BY updated DESC",
+  "fields": "summary"
+}
+```
 
 Каждая найденная задача = один буллит в разделе "прошлая неделя". Дедупликация не нужна — JQL уже возвращает по одной записи на задачу, даже если списаний было несколько.
 
 ### 3. Запроси задачи текущего спринта: сначала «в работе», затем To Do
 
-Два запроса с общим фильтром — отдельно задачи, которые уже в работе, и отдельно ещё не начатые:
+Сделай две выборки через `jira_search`. Для обеих передай `fields: "summary,status,customfield_10818,customfield_10819"` и используй общий фильтр.
 
-```bash
-BASE='project = ECO AND cf[10109] in openSprints() AND assignee = currentUser() AND issuetype not in subtaskIssueTypes() AND cf[10818] is not EMPTY'
-
-# 3a. Уже в работе
-python "${CLAUDE_SKILL_DIR}/../../scripts/jira.py" search "$BASE AND statusCategory = \"In Progress\" ORDER BY Rank ASC" --fields summary,status,customfield_10818,customfield_10819
-
-# 3b. Ещё не начатые
-python "${CLAUDE_SKILL_DIR}/../../scripts/jira.py" search "$BASE AND statusCategory = \"To Do\" ORDER BY Rank ASC" --fields summary,status,customfield_10818,customfield_10819
+```text
+project = ECO AND cf[10109] in openSprints() AND assignee = currentUser() AND issuetype not in subtaskIssueTypes() AND cf[10818] is not EMPTY
 ```
 
+- **3a. В работе.** Допиши `AND statusCategory = "In Progress" ORDER BY Rank ASC`.
+- **3b. To Do.** Допиши `AND statusCategory = "To Do" ORDER BY Rank ASC`.
+
 - `cf[10109]` = поле **Спринт** (в этой Jira оно локализовано, поэтому `sprint in openSprints()` не работает — только через `cf[10109]`)
-- `customfield_10818` = **DEV est (ч)**
-- `customfield_10819` = **DEV spent (ч)** (пустое значение = 0)
+- `customfield_10818.value` = **DEV est (ч)**
+- `customfield_10819.value` = **DEV spent (ч)**. Пустое или отсутствующее значение считай за 0.
 - Фильтруй по **категории** статуса (`statusCategory`), а не по названию: названия статусов локализованы и их много (`В работе`, `Awaiting CR`, `Ready for DEV`…), а категорий всего три — `To Do`, `In Progress`, `Done`. Задачи категории `Done` (включая нестандартные «готовые» статусы вроде `Merged`) не попадают ни в один из двух запросов.
 - `issuetype not in subtaskIssueTypes()` исключает подзадачи — в план на неделю идут только полноценные задачи.
 - `cf[10818] is not EMPTY` исключает задачи без выставленной оценки DEV est — по ним нельзя посчитать бюджет, поэтому в план они не попадают вовсе (не показывать с пометкой, а просто не включать).
@@ -135,7 +130,6 @@ remaining = max(0, DEV est - DEV spent)
 
 | Ошибка | Как исправить |
 |---|---|
-| Jira через Atlassian MCP / `itgri.atlassian.net` | Jira переехала на self-hosted `jira.sun-team.ru`, MCP к ней не подключается — только `jira.py` |
 | `sprint in openSprints()` → «Поле sprint не существует» | Поле спринта локализовано — писать `cf[10109] in openSprints()` |
 | Включены задачи в статусе Done/Merged в план на неделю | Фильтровать по `statusCategory != Done`, а не по конкретному статусу — "готовых" статусов может быть несколько |
 | Буллит = дословный Jira summary с префиксами `[AND]` | Переформулировать кратко и по-человечески, убрать служебные префиксы |
